@@ -1,0 +1,12 @@
+[
+{"id":1234457,"latitude":8.974631,"longitude":105.390789,"age":2,"gender":"male"},
+{"id":7212190,"latitude":8.998917,"longitude":105.395684,"age":61,"gender":"female"},
+{"id":6458740,"latitude":8.992634,"longitude":105.386636,"age":23,"gender":"female"},
+{"id":4878223,"latitude":8.977079,"longitude":105.390442,"age":45,"gender":"female"},
+{"id":5216583,"latitude":8.998751,"longitude":105.386629,"age":34,"gender":"male"},
+{"id":2322259,"latitude":9.006486,"longitude":105.387465,"age":37,"gender":"female"},
+{"id":2920290,"latitude":9.015063,"longitude":105.39174,"age":95,"gender":"female"},
+{"id":8119115,"latitude":8.985736,"longitude":105.38298,"age":51,"gender":"female"},
+{"id":1066994,"latitude":8.961881,"longitude":105.381501,"age":50,"gender":"male"},
+{"id":9363924,"latitude":9.014709,"longitude":105.406244,"age":1,"gender":"female"}
+]

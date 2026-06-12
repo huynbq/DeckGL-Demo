@@ -1,15 +1,16 @@
 import "./App.css";
 import { useEffect, useMemo, useState } from "react";
+import { WebMercatorViewport } from "@deck.gl/core";
 import type { Color, MapViewState } from "@deck.gl/core";
 import { DeckGL } from "@deck.gl/react";
-import { PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
-import { TileLayer } from "@deck.gl/geo-layers";
-import type {
-  _Tile2DHeader as Tile2DHeader,
-  _TileLoadProps as TileLoadProps,
-} from "@deck.gl/geo-layers";
+import { ScatterplotLayer } from "@deck.gl/layers";
 import { Map } from "react-map-gl/maplibre";
 import "maplibre-gl/dist/maplibre-gl.css";
+
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:4000";
+const PERSON_RECORD_SIZE = 18;
+const MAX_POINTS_PER_REQUEST = 300000;
 
 const INITIAL_VIEW_STATE: MapViewState = {
   longitude: 106.6297,
@@ -17,14 +18,6 @@ const INITIAL_VIEW_STATE: MapViewState = {
   zoom: 5.4,
   pitch: 0,
   bearing: 0,
-};
-
-type DataType = {
-  id: number;
-  latitude: number;
-  longitude: number;
-  gender: string;
-  age: number;
 };
 
 type AgeBucket = {
@@ -42,138 +35,212 @@ type PopulationStats = {
   ageBuckets: AgeBucket[];
 };
 
-type TileMetadata = {
-  generatedAt: string;
-  source: string;
-  minZoom: number;
-  maxZoom: number;
+type BackendMetadata = {
   stats: PopulationStats;
 };
 
-type TileHighlight = {
-  polygon: [number, number][];
+type Bounds = {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
 };
 
-const MALE_COLOR: Color = [0, 128, 255, 255];
-const FEMALE_COLOR: Color = [255, 0, 128, 255];
-const TILE_FILL_COLOR: Color = [250, 204, 21, 14];
-const TILE_LINE_COLOR: Color = [250, 204, 21, 180];
-const TILE_CONFIG = {
-  minZoom: 4,
-  maxZoom: 12,
-  extent: [102, 8, 110, 24] as number[],
-  tileSize: 512,
-  maxRequests: 12,
-  maxCacheSize: 160,
-  debounceTime: 80,
-} as const;
-const EMPTY_STATS = getPopulationStats([]);
+type BinaryPoints = {
+  ids: BigUint64Array;
+  positions: Float32Array;
+  colors: Uint8Array;
+  ages: Uint8Array;
+  genders: Uint8Array;
+  length: number;
+};
 
-function tileXToLongitude(x: number, zoom: number) {
-  return (x / 2 ** zoom) * 360 - 180;
-}
+const MALE_COLOR = [0, 128, 255, 255] as const satisfies Color;
+const FEMALE_COLOR = [255, 0, 128, 255] as const satisfies Color;
 
-function tileYToLatitude(y: number, zoom: number) {
-  const radians = Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** zoom)));
-  return (radians * 180) / Math.PI;
-}
+const EMPTY_STATS: PopulationStats = {
+  total: 0,
+  male: 0,
+  female: 0,
+  minAge: 0,
+  maxAge: 0,
+  averageAge: 0,
+  ageBuckets: [
+    { label: "0-17", count: 0 },
+    { label: "18-34", count: 0 },
+    { label: "35-54", count: 0 },
+    { label: "55+", count: 0 },
+  ],
+};
 
-function getTileHighlight(tile: Tile2DHeader<DataType[]>): TileHighlight {
-  const { x, y, z } = tile.index;
-  const west = tileXToLongitude(x, z);
-  const east = tileXToLongitude(x + 1, z);
-  const north = tileYToLatitude(y, z);
-  const south = tileYToLatitude(y + 1, z);
-
-  return {
-    polygon: [
-      [west, north],
-      [east, north],
-      [east, south],
-      [west, south],
-    ],
-  };
-}
-
-function getPointMinPixels(tileZoom: number) {
-  if (tileZoom <= 6) return 2.2;
-  if (tileZoom <= 8) return 1.6;
+function getPointMinPixels(zoom: number) {
+  if (zoom <= 6) return 2.2;
+  if (zoom <= 8) return 1.6;
   return 1;
 }
 
-function getPopulationStats(data: DataType[]): PopulationStats {
-  const stats = data.reduce(
-    (acc, person) => {
-      if (person.gender === "male") {
-        acc.male += 1;
-      }
+function getViewportBounds(viewState: MapViewState): Bounds {
+  const viewport = new WebMercatorViewport({
+    ...viewState,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  });
 
-      if (person.gender === "female") {
-        acc.female += 1;
-      }
+  const [west, north] = viewport.unproject([0, 0]);
+  const [east, south] = viewport.unproject([
+    window.innerWidth,
+    window.innerHeight,
+  ]);
 
-      acc.ageSum += person.age;
-      acc.minAge = Math.min(acc.minAge, person.age);
-      acc.maxAge = Math.max(acc.maxAge, person.age);
+  return { west, south, east, north };
+}
 
-      if (person.age < 18) acc.ageBuckets[0].count += 1;
-      else if (person.age < 35) acc.ageBuckets[1].count += 1;
-      else if (person.age < 55) acc.ageBuckets[2].count += 1;
-      else acc.ageBuckets[3].count += 1;
+function decodeBinaryPoints(buffer: ArrayBuffer): BinaryPoints {
+  const length = Math.floor(buffer.byteLength / PERSON_RECORD_SIZE);
+  const view = new DataView(buffer);
+  const ids = new BigUint64Array(length);
+  const positions = new Float32Array(length * 2);
+  const colors = new Uint8Array(length * 4);
+  const ages = new Uint8Array(length);
+  const genders = new Uint8Array(length);
 
-      return acc;
-    },
-    {
-      male: 0,
-      female: 0,
-      ageSum: 0,
-      minAge: Number.POSITIVE_INFINITY,
-      maxAge: Number.NEGATIVE_INFINITY,
-      ageBuckets: [
-        { label: "0-17", count: 0 },
-        { label: "18-34", count: 0 },
-        { label: "35-54", count: 0 },
-        { label: "55+", count: 0 },
-      ],
-    },
-  );
+  for (let index = 0; index < length; index += 1) {
+    const offset = index * PERSON_RECORD_SIZE;
+    const gender = view.getUint8(offset + 17);
+    const color = gender === 0 ? MALE_COLOR : FEMALE_COLOR;
+
+    ids[index] = view.getBigUint64(offset, true);
+    positions[index * 2] = view.getFloat32(offset + 8, true);
+    positions[index * 2 + 1] = view.getFloat32(offset + 12, true);
+    ages[index] = view.getUint8(offset + 16);
+    genders[index] = gender;
+    colors[index * 4] = color[0];
+    colors[index * 4 + 1] = color[1];
+    colors[index * 4 + 2] = color[2];
+    colors[index * 4 + 3] = color[3];
+  }
+
+  return { ids, positions, colors, ages, genders, length };
+}
+
+function getStatsFromBinary(points: BinaryPoints | null): PopulationStats {
+  if (!points || points.length === 0) return EMPTY_STATS;
+
+  let male = 0;
+  let female = 0;
+  let ageSum = 0;
+  let minAge = Number.POSITIVE_INFINITY;
+  let maxAge = Number.NEGATIVE_INFINITY;
+  const ageBuckets = [
+    { label: "0-17", count: 0 },
+    { label: "18-34", count: 0 },
+    { label: "35-54", count: 0 },
+    { label: "55+", count: 0 },
+  ];
+
+  for (let index = 0; index < points.length; index += 1) {
+    const gender = points.genders[index];
+    const age = points.ages[index];
+
+    if (gender === 0) male += 1;
+    else female += 1;
+
+    ageSum += age;
+    minAge = Math.min(minAge, age);
+    maxAge = Math.max(maxAge, age);
+
+    if (age < 18) ageBuckets[0].count += 1;
+    else if (age < 35) ageBuckets[1].count += 1;
+    else if (age < 55) ageBuckets[2].count += 1;
+    else ageBuckets[3].count += 1;
+  }
 
   return {
-    total: data.length,
-    male: stats.male,
-    female: stats.female,
-    minAge: data.length ? stats.minAge : 0,
-    maxAge: data.length ? stats.maxAge : 0,
-    averageAge: data.length ? stats.ageSum / data.length : 0,
-    ageBuckets: stats.ageBuckets,
+    total: points.length,
+    male,
+    female,
+    minAge,
+    maxAge,
+    averageAge: ageSum / points.length,
+    ageBuckets,
   };
 }
 
 function App() {
-  const [metadata, setMetadata] = useState<TileMetadata | null>(null);
-  const [visibleTileData, setVisibleTileData] = useState<DataType[]>([]);
+  const [metadata, setMetadata] = useState<BackendMetadata | null>(null);
+  const [points, setPoints] = useState<BinaryPoints | null>(null);
+  const [viewState, setViewState] = useState<MapViewState>(INITIAL_VIEW_STATE);
   const [fps, setFps] = useState(0);
-  const [showBorder, setShowBorder] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
   useEffect(() => {
     let ignore = false;
 
-    async function loadTileMetadata() {
-      const response = await fetch("/tiles/metadata.json");
+    async function loadMetadata() {
+      const response = await fetch(`${API_BASE_URL}/api/metadata`);
       if (!response.ok) return;
 
-      const data = (await response.json()) as TileMetadata;
+      const data = (await response.json()) as BackendMetadata;
 
       if (!ignore) {
         setMetadata(data);
       }
     }
 
-    void loadTileMetadata();
+    void loadMetadata();
 
     return () => {
       ignore = true;
     };
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const bounds = getViewportBounds(viewState);
+    const timeoutId = window.setTimeout(async () => {
+      const params = new URLSearchParams({
+        west: bounds.west.toString(),
+        south: bounds.south.toString(),
+        east: bounds.east.toString(),
+        north: bounds.north.toString(),
+        limit: MAX_POINTS_PER_REQUEST.toString(),
+      });
+
+      setIsLoading(true);
+      setError(null);
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/points?${params}`, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`Point request failed with ${response.status}`);
+        }
+
+        const buffer = await response.arrayBuffer();
+        setPoints(decodeBinaryPoints(buffer));
+      } catch (requestError) {
+        if (!controller.signal.aborted) {
+          setError(
+            requestError instanceof Error
+              ? requestError.message
+              : "Unable to load points",
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      }
+    }, 500);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [viewState]);
 
   useEffect(() => {
     let frameId = 0;
@@ -198,104 +265,42 @@ function App() {
   }, []);
 
   const globalStats = metadata?.stats ?? EMPTY_STATS;
-  const renderedStats = useMemo(
-    () => getPopulationStats(visibleTileData),
-    [visibleTileData],
-  );
+  const renderedStats = useMemo(() => getStatsFromBinary(points), [points]);
 
   const layers = useMemo(
     () => [
-      new TileLayer<DataType[]>({
-        id: `vietnam-tile-borders-${showBorder ? "visible" : "hidden"}`,
-        data: "/tiles/{z}/{x}/{y}.json",
-        minZoom: metadata?.minZoom ?? TILE_CONFIG.minZoom,
-        maxZoom: metadata?.maxZoom ?? TILE_CONFIG.maxZoom,
-        extent: TILE_CONFIG.extent,
-        visible: showBorder,
+      new ScatterplotLayer({
+        id: "vietnam-population-binary",
+        data: {
+          length: points?.length ?? 0,
+          attributes: {
+            getPosition: {
+              value: points?.positions,
+              size: 2,
+            },
+            getFillColor: {
+              value: points?.colors,
+              size: 4,
+            },
+          },
+        },
         pickable: false,
-        tileSize: TILE_CONFIG.tileSize,
-        maxRequests: TILE_CONFIG.maxRequests,
-        maxCacheSize: TILE_CONFIG.maxCacheSize,
-        debounceTime: TILE_CONFIG.debounceTime,
-        refinementStrategy: "best-available",
-        getTileData: () => [],
-        renderSubLayers: (props) =>
-          new PolygonLayer<TileHighlight>({
-            id: `${props.id}-highlight`,
-            data: [getTileHighlight(props.tile)],
-            pickable: false,
-            stroked: showBorder,
-            filled: showBorder,
-            getPolygon: (d: TileHighlight) => d.polygon,
-            getFillColor: TILE_FILL_COLOR,
-            getLineColor: TILE_LINE_COLOR,
-            lineWidthMinPixels: 1,
-          }),
-      }),
-      new TileLayer<DataType[]>({
-        id: "vietnam-population",
-        data: "/tiles/{z}/{x}/{y}.json",
-        minZoom: metadata?.minZoom ?? TILE_CONFIG.minZoom,
-        maxZoom: metadata?.maxZoom ?? TILE_CONFIG.maxZoom,
-        extent: TILE_CONFIG.extent,
-        pickable: true,
-        tileSize: TILE_CONFIG.tileSize,
-        maxRequests: TILE_CONFIG.maxRequests,
-        maxCacheSize: TILE_CONFIG.maxCacheSize,
-        debounceTime: TILE_CONFIG.debounceTime,
-        refinementStrategy: "best-available",
-        getTileData: async ({ index, signal }: TileLoadProps) => {
-          const response = await fetch(
-            `/tiles/${index.z}/${index.x}/${index.y}.json`,
-            { signal },
-          );
-
-          if (!response.ok) return [];
-          return (await response.json()) as DataType[];
-        },
-        onViewportLoad: (tiles: Tile2DHeader<DataType[]>[]) => {
-          setVisibleTileData(tiles.flatMap((tile) => tile.content ?? []));
-        },
-        onTileError: (error) => {
-          console.warn("Unable to load population tile", error);
-        },
-        renderSubLayers: (props) =>
-          new ScatterplotLayer<DataType>({
-            id: `${props.id}-points`,
-            data: props.data,
-            pickable: true,
-            getPosition: (d: DataType) => [d.longitude, d.latitude],
-            getFillColor: (d: DataType) =>
-              d.gender === "male" ? MALE_COLOR : FEMALE_COLOR,
-            getRadius: 1,
-            radiusMinPixels: getPointMinPixels(props.tile.index.z),
-            radiusMaxPixels: 4,
-          }),
+        getRadius: 1,
+        radiusMinPixels: getPointMinPixels(viewState.zoom),
+        radiusMaxPixels: 4,
       }),
     ],
-    [metadata, showBorder],
+    [points, viewState.zoom],
   );
 
   return (
     <main className="map-page">
       <DeckGL
-        initialViewState={INITIAL_VIEW_STATE}
+        viewState={viewState}
         controller
         layers={layers}
-        getTooltip={({ object }) => {
-          if (!object) return null;
-
-          const person = object as DataType;
-
-          return {
-            html: `
-              <strong>Person #${person.id}</strong><br />
-              Gender: ${person.gender}<br />
-              Age: ${person.age}<br />
-              Longitude: ${person.longitude.toFixed(4)}<br />
-              Latitude: ${person.latitude.toFixed(4)}
-            `,
-          };
+        onViewStateChange={({ viewState: nextViewState }) => {
+          setViewState(nextViewState as MapViewState);
         }}
       >
         <Map mapStyle="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json" />
@@ -307,6 +312,11 @@ function App() {
           <strong>{fps} FPS</strong>
         </div>
 
+        <p className="stats-subtitle">
+          Backend binary viewport query {isLoading ? "loading..." : "ready"}
+        </p>
+        {error ? <p className="stats-error">{error}</p> : null}
+
         <dl className="stats-grid">
           <div>
             <dt>Rendered</dt>
@@ -317,37 +327,37 @@ function App() {
             <dd>{globalStats.total.toLocaleString()}</dd>
           </div>
           <div>
-            <dt>Male</dt>
-            <dd>{globalStats.male.toLocaleString()}</dd>
+            <dt>Visible male</dt>
+            <dd>{renderedStats.male.toLocaleString()}</dd>
           </div>
           <div>
-            <dt>Female</dt>
-            <dd>{globalStats.female.toLocaleString()}</dd>
+            <dt>Visible female</dt>
+            <dd>{renderedStats.female.toLocaleString()}</dd>
           </div>
           <div>
             <dt>Avg age</dt>
-            <dd>{globalStats.averageAge.toFixed(1)}</dd>
+            <dd>{renderedStats.averageAge.toFixed(1)}</dd>
           </div>
           <div>
             <dt>Min age</dt>
-            <dd>{globalStats.minAge}</dd>
+            <dd>{renderedStats.minAge}</dd>
           </div>
           <div>
             <dt>Max age</dt>
-            <dd>{globalStats.maxAge}</dd>
+            <dd>{renderedStats.maxAge}</dd>
           </div>
         </dl>
 
         <div className="age-section">
-          <h2>Age Groups</h2>
-          {globalStats.ageBuckets.map((bucket) => (
+          <h2>Visible Age Groups</h2>
+          {renderedStats.ageBuckets.map((bucket) => (
             <div className="age-row" key={bucket.label}>
               <span>{bucket.label}</span>
               <div className="age-bar" aria-hidden="true">
                 <span
                   style={{
-                    width: globalStats.total
-                      ? `${Math.max((bucket.count / globalStats.total) * 100, 1)}%`
+                    width: renderedStats.total
+                      ? `${Math.max((bucket.count / renderedStats.total) * 100, 1)}%`
                       : "0%",
                   }}
                 />
@@ -356,13 +366,6 @@ function App() {
             </div>
           ))}
         </div>
-        <button
-          className="border-toggle"
-          type="button"
-          onClick={() => setShowBorder((current) => !current)}
-        >
-          {showBorder ? "Hide Border" : "Show Border"}
-        </button>
       </aside>
     </main>
   );

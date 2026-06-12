@@ -2,6 +2,7 @@ const PERSON_RECORD_SIZE = 18;
 const CHUNK_LIMIT = 100_000;
 const GRID_COLS = 512;
 const GRID_ROWS = 512;
+const MAX_CANDIDATES_PER_SCREEN_CELL = 100;
 
 const MALE_COLOR = [0, 128, 255, 255] as const;
 const FEMALE_COLOR = [255, 0, 128, 255] as const;
@@ -49,12 +50,29 @@ let apiUrl = "";
 let abortController: AbortController | null = null;
 
 function getSamplingConfig(zoom: number) {
-  if (zoom < 5) return { cellPixels: 10, maxPerCell: 3 };
-  if (zoom < 7) return { cellPixels: 8, maxPerCell: 3 };
-  if (zoom < 9) return { cellPixels: 6, maxPerCell: 3 };
-  if (zoom < 11) return { cellPixels: 4, maxPerCell: 3 };
-  if (zoom < 13) return { cellPixels: 3, maxPerCell: 5 };
-  return { cellPixels: 2, maxPerCell: 8 };
+  if (zoom < 5) return { cellPixels: 8, maxPerCell: 8 };
+  if (zoom < 7) return { cellPixels: 6, maxPerCell: 10 };
+  if (zoom < 9) return { cellPixels: 5, maxPerCell: 10 };
+  if (zoom < 11) return { cellPixels: 4, maxPerCell: 10 };
+  if (zoom < 13) return { cellPixels: 3, maxPerCell: 12 };
+  return { cellPixels: 2, maxPerCell: 16 };
+}
+
+function getRepresentativeCount(realCount: number, maxPerCell: number, zoom: number) {
+  if (realCount <= 0) return 0;
+
+  const densityScale = zoom < 7 ? Math.sqrt(realCount) * 1.5 : Math.sqrt(realCount);
+  return Math.min(maxPerCell, Math.max(1, Math.ceil(densityScale)));
+}
+
+function getDensityWeight(realCount: number, maxRealCount: number) {
+  if (realCount <= 0 || maxRealCount <= 1) return realCount > 0 ? 1 : 0;
+  return Math.log1p(realCount) / Math.log1p(maxRealCount);
+}
+
+function getDensityAlpha(weight: number) {
+  const emphasizedWeight = Math.sqrt(weight);
+  return Math.round(25 + emphasizedWeight * 230);
 }
 
 function decodeChunk(buffer: ArrayBuffer, pointCount: number, offset: number) {
@@ -152,6 +170,8 @@ function selectPoints(bounds: Bounds, zoom: number, width: number, height: numbe
       colors: new Uint8Array(0),
       ages: new Uint8Array(0),
       genders: new Uint8Array(0),
+      densities: new Uint32Array(0),
+      weights: new Float32Array(0),
       count: 0,
     };
   }
@@ -179,16 +199,17 @@ function selectPoints(bounds: Bounds, zoom: number, width: number, height: numbe
   const samplingConfig = getSamplingConfig(zoom);
   const columns = Math.max(1, Math.ceil(width / samplingConfig.cellPixels));
   const rows = Math.max(1, Math.ceil(height / samplingConfig.cellPixels));
-  const cellPixelCounts = new Uint16Array(columns * rows);
+  const screenCellTotal = columns * rows;
+  const screenCellCounts = new Uint32Array(screenCellTotal);
+  const candidateCounts = new Uint8Array(screenCellTotal);
+  const candidates = new Uint32Array(
+    screenCellTotal * MAX_CANDIDATES_PER_SCREEN_CELL,
+  );
 
   const lonCellSize = ((bounds.east - bounds.west) / columns) || 1;
   const latCellSize = ((bounds.north - bounds.south) / rows) || 1;
 
-  const outPositions: number[] = [];
-  const outColors: number[] = [];
-  const outAges: number[] = [];
-  const outGenders: number[] = [];
-  const outIds: bigint[] = [];
+  let maxVisibleCellCount = 0;
 
   for (let cy = cellYMin; cy <= cellYMax; cy++) {
     for (let cx = cellXMin; cx <= cellXMax; cx++) {
@@ -209,27 +230,66 @@ function selectPoints(bounds: Bounds, zoom: number, width: number, height: numbe
         )
           continue;
 
-        const screenCellX = Math.min(
-          Math.floor((lon - bounds.west) / lonCellSize),
-          columns - 1,
+        const screenCellX = Math.max(
+          0,
+          Math.min(Math.floor((lon - bounds.west) / lonCellSize), columns - 1),
         );
-        const screenCellY = Math.min(
-          Math.floor((lat - bounds.south) / latCellSize),
-          rows - 1,
+        const screenCellY = Math.max(
+          0,
+          Math.min(Math.floor((lat - bounds.south) / latCellSize), rows - 1),
         );
         const screenCellIndex = screenCellY * columns + screenCellX;
 
-        if (cellPixelCounts[screenCellIndex] >= samplingConfig.maxPerCell)
-          continue;
-        cellPixelCounts[screenCellIndex]++;
+        const realCount = screenCellCounts[screenCellIndex] + 1;
+        screenCellCounts[screenCellIndex] = realCount;
+        if (realCount > maxVisibleCellCount) maxVisibleCellCount = realCount;
 
-        outPositions.push(lon, lat);
-        const color = genders[i] === 0 ? MALE_COLOR : FEMALE_COLOR;
-        outColors.push(color[0], color[1], color[2], color[3]);
-        outAges.push(ages[i]);
-        outGenders.push(genders[i]);
-        outIds.push(store.ids[i]);
+        const candidateCount = candidateCounts[screenCellIndex];
+        if (candidateCount < MAX_CANDIDATES_PER_SCREEN_CELL) {
+          candidates[
+            screenCellIndex * MAX_CANDIDATES_PER_SCREEN_CELL + candidateCount
+          ] = i;
+          candidateCounts[screenCellIndex] = candidateCount + 1;
+        }
       }
+    }
+  }
+
+  const outPositions: number[] = [];
+  const outColors: number[] = [];
+  const outAges: number[] = [];
+  const outGenders: number[] = [];
+  const outIds: bigint[] = [];
+  const outDensities: number[] = [];
+  const outWeights: number[] = [];
+
+  for (let screenCellIndex = 0; screenCellIndex < screenCellTotal; screenCellIndex++) {
+    const realCount = screenCellCounts[screenCellIndex];
+    if (realCount === 0) continue;
+
+    const candidateCount = candidateCounts[screenCellIndex];
+    const representativeCount = Math.min(
+      candidateCount,
+      getRepresentativeCount(realCount, samplingConfig.maxPerCell, zoom),
+    );
+    const weight = getDensityWeight(realCount, maxVisibleCellCount);
+    const alpha = getDensityAlpha(weight);
+
+    for (let candidateOffset = 0; candidateOffset < representativeCount; candidateOffset++) {
+      const i = candidates[
+        screenCellIndex * MAX_CANDIDATES_PER_SCREEN_CELL + candidateOffset
+      ];
+      const lon = positions[i * 2];
+      const lat = positions[i * 2 + 1];
+      const color = genders[i] === 0 ? MALE_COLOR : FEMALE_COLOR;
+
+      outPositions.push(lon, lat);
+      outColors.push(color[0], color[1], color[2], alpha);
+      outAges.push(ages[i]);
+      outGenders.push(genders[i]);
+      outIds.push(store.ids[i]);
+      outDensities.push(realCount);
+      outWeights.push(weight);
     }
   }
 
@@ -239,6 +299,8 @@ function selectPoints(bounds: Bounds, zoom: number, width: number, height: numbe
     colors: new Uint8Array(outColors),
     ages: new Uint8Array(outAges),
     genders: new Uint8Array(outGenders),
+    densities: new Uint32Array(outDensities),
+    weights: new Float32Array(outWeights),
     count: outPositions.length / 2,
   };
 }
@@ -336,6 +398,8 @@ ctx.onmessage = (event: MessageEvent) => {
         colors: result.colors,
         ages: result.ages,
         genders: result.genders,
+        densities: result.densities,
+        weights: result.weights,
         count: result.count,
       },
       [
@@ -344,6 +408,8 @@ ctx.onmessage = (event: MessageEvent) => {
         result.colors.buffer,
         result.ages.buffer,
         result.genders.buffer,
+        result.densities.buffer,
+        result.weights.buffer,
       ],
     );
     return;

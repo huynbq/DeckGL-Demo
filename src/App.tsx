@@ -57,6 +57,8 @@ type SelectedData = {
   colors: Uint8Array;
   ages: Uint8Array;
   genders: Uint8Array;
+  densities: Uint32Array;
+  weights: Float32Array;
   count: number;
 };
 
@@ -178,6 +180,8 @@ function App() {
             colors: msg.colors,
             ages: msg.ages,
             genders: msg.genders,
+            densities: msg.densities,
+            weights: msg.weights,
             count: msg.count,
           });
         }
@@ -316,12 +320,16 @@ function App() {
           const lon = selectedData.positions[index * 2];
           const lat = selectedData.positions[index * 2 + 1];
           const gender = selectedData.genders[index] === 0 ? "Male" : "Female";
+          const density = selectedData.densities[index];
+          const densityWeight = selectedData.weights[index];
 
           return {
             html: `
               <strong>Citizen #${selectedData.ids[index].toString()}</strong><br />
               Gender: ${gender}<br />
               Age: ${selectedData.ages[index]}<br />
+              Cell density: ${density.toLocaleString()} people<br />
+              Density weight: ${densityWeight.toFixed(2)}<br />
               Lon: ${lon.toFixed(5)}<br />
               Lat: ${lat.toFixed(5)}
             `,
